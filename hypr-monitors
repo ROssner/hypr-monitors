@@ -49,6 +49,39 @@ def hypr_monitors():
     return json.loads(run("hyprctl", "-j", "monitors", "all").stdout)
 
 
+VENDORS = {
+    "dell": "DELL", "samsung": "Samsung", "hp": "HP", "hewlett": "HP",
+    "lg": "LG", "goldstar": "LG", "asus": "ASUS", "acer": "Acer", "benq": "BenQ",
+    "aoc": "AOC", "viewsonic": "ViewSonic", "philips": "Philips", "lenovo": "Lenovo",
+    "msi": "MSI", "micro-star": "MSI", "gigabyte": "Gigabyte", "apple": "Apple",
+    "sony": "Sony", "iiyama": "iiyama", "eizo": "EIZO", "xiaomi": "Xiaomi",
+    "huawei": "Huawei", "sharp": "Sharp", "boe": "BOE", "auo": "AUO",
+    "innolux": "Innolux", "chimei": "Innolux", "panasonic": "Panasonic", "nec": "NEC",
+    "toshiba": "Toshiba", "vizio": "Vizio", "hisense": "Hisense", "tcl": "TCL",
+    "framework": "Framework", "microsoft": "Microsoft", "google": "Google",
+}
+CORP_WORDS = {"inc", "inc.", "corp", "corp.", "corporation", "co", "co.", "ltd", "ltd.",
+              "llc", "gmbh", "company", "electric", "electronics", "display", "technology",
+              "technologies", "international", "limited", "group", "&", ","}
+
+
+def short_vendor(make, model=""):
+    """'Dell Inc.' -> 'DELL', 'Samsung Electric Company' -> 'Samsung', 'HP Inc.' -> 'HP'."""
+    for text in (make or "", model or ""):
+        first = text.strip().split(" ")[0].lower().rstrip(".,") if text.strip() else ""
+        if first in VENDORS:
+            return VENDORS[first]
+    words = [w for w in (make or "").split() if w.lower() not in CORP_WORDS]
+    if not words or words[0].lower().startswith("0x"):
+        return ""
+    return " ".join(words[:2])
+
+
+def display_label(name, make, model=""):
+    vendor = short_vendor(make, model)
+    return f"{name} · {vendor}" if vendor else name
+
+
 def fmt_num(v):
     s = f"{v:.6f}".rstrip("0").rstrip(".")
     return s or "0"
@@ -58,6 +91,7 @@ class Mon:
     def __init__(self, d):
         self.name = d["name"]
         self.desc = f'{d.get("make", "")} {d.get("model", "")}'.strip() or d["description"]
+        self.label = display_label(self.name, d.get("make", ""), d.get("model", ""))
         self.managed = not self.name.startswith("eDP")
         self.modes = []
         for m in d.get("availableModes", []):
@@ -233,7 +267,7 @@ class Window(Adw.ApplicationWindow):
             self.group.set_title("No external monitors")
             return
         self.loading = True
-        self.group.set_title(m.name)
+        self.group.set_title(m.label)
         self.group.set_description(m.desc)
 
         en = Adw.SwitchRow(title="Enabled", active=m.enabled)
@@ -337,7 +371,7 @@ class Window(Adw.ApplicationWindow):
             cr.select_font_face("Sans", 0, 1)
             cr.set_font_size(max(10, min(18, rw / 10)))
             cr.move_to(x + 10, y + 24)
-            cr.show_text(m.name)
+            cr.show_text(m.label)
             cr.select_font_face("Sans", 0, 0)
             cr.set_font_size(max(9, min(13, rw / 14)))
             cr.move_to(x + 10, y + 42)
@@ -572,7 +606,8 @@ def identify_main():
         LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                        css_classes=["identify-card"])
-        card.append(Gtk.Label(label=name, css_classes=["identify-name"]))
+        title = display_label(name, d.get("make", ""), d.get("model", "")) if d else name
+        card.append(Gtk.Label(label=title, css_classes=["identify-name"]))
         model = f'{d.get("make", "")} {d.get("model", "")}'.strip()
         if d:
             mode = f'{d["width"]}×{d["height"]} @ {d["refreshRate"]:.0f} Hz · {fmt_num(float(d["scale"]))}×'
