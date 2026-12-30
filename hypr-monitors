@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Hypr Monitors: a small, safe GUI for arranging Hyprland monitors.
+
+Safety rules:
+  * "Apply" changes monitors live only, and reverts automatically unless you
+    confirm within a few seconds.
+  * "Save" writes only a clearly marked block at the end of monitors.conf,
+    after making a timestamped backup. Every other line is kept.
+  * The laptop panel (eDP-*) is never written, so Omarchy's lid toggle keeps
+    control of it.
+"""
+import datetime
+import json
+import os
+import shutil
+import subprocess
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, GObject, Gtk  # noqa: E402
+
+CONF = os.environ.get("HYPR_MONITORS_CONF") or os.path.expanduser("~/.config/hypr/monitors.conf")
+BACKUP_DIR = os.path.join(os.path.dirname(CONF), "monitor-backups")
+BEGIN = "# >>> hypr-monitors: managed block (written by the Hypr Monitors app)"
+END = "# <<< hypr-monitors"
+SCALES = [1.0, 1.25, 1.333333, 1.5, 1.6, 1.666667, 2.0]
+TRANSFORMS = [(0, "Normal"), (1, "90°"), (2, "180°"), (3, "270°")]
+REVERT_SECS = 15
+SNAP_PX = 12  # snap distance in screen pixels
+
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def hypr_monitors():
+    return json.loads(run("hyprctl", "-j", "monitors", "all").stdout)
+
+
+def fmt_num(v):
+    s = f"{v:.6f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+class Mon:
+    def __init__(self, d):
+        self.name = d["name"]
+        self.desc = f'{d.get("make", "")} {d.get("model", "")}'.strip() or d["description"]
+        self.managed = not self.name.startswith("eDP")
+        self.modes = []
+        for m in d.get("availableModes", []):
+            m = m.removesuffix("Hz")
+            if m not in self.modes:
+                self.modes.append(m)
+        self.w, self.h = d["width"], d["height"]
+        self.refresh = d["refreshRate"]
+        self.x, self.y = d["x"], d["y"]
+        self.scale = float(d["scale"])
+        self.transform = int(d["transform"]) % 4
+        self.enabled = not d.get("disabled", False)
+        self.mode = self._closest_mode()
+
+    def _closest_mode(self):
+        best, best_d = None, 1e9
+        for m in self.modes:
+            res, _, r = m.partition("@")
+            if res == f"{self.w}x{self.h}":
+                dist = abs(float(r or 0) - self.refresh)
+                if dist < best_d:
+                    best, best_d = m, dist
+        if best is None:
+            best = f"{self.w}x{self.h}@{self.refresh:.2f}"
+            self.modes.insert(0, best)
+        return best
+
+    def set_mode(self, m):
+        self.mode = m
+        res, _, r = m.partition("@")
+        w, h = res.split("x")
+        self.w, self.h, self.refresh = int(w), int(h), float(r or 60)
+
+    def logical(self):
+        w, h = self.w / self.scale, self.h / self.scale
+        if self.transform % 2:
+            w, h = h, w
+        return round(w), round(h)
+
+    def rule(self):
+        if not self.enabled:
+            return f"{self.name},disable"
+        return (f"{self.name},{self.mode},{self.x}x{self.y},"
+                f"{fmt_num(self.scale)},transform,{self.transform}")
+
+    def snapshot(self):
+        return (self.mode, self.x, self.y, self.scale, self.transform, self.enabled)
+
+
+def restart_layers():
+    """Waybar and the wallpaper don't follow monitors that moved: restart them."""
+    if shutil.which("omarchy-restart-waybar"):
+        subprocess.Popen(["omarchy-restart-waybar"], start_new_session=True)
+    bg = os.path.expanduser("~/.config/omarchy/current/background")
+    if run("pgrep", "-x", "swaybg").returncode == 0 and os.path.exists(bg):
+        run("pkill", "-x", "swaybg")
+        launcher = ["uwsm-app", "--"] if shutil.which("uwsm-app") else []
+        subprocess.Popen([*launcher, "swaybg", "-i", bg, "-m", "fill"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def apply_rules(mons):
+    batch = " ; ".join(f"keyword monitor {m.rule()}" for m in mons if m.managed)
+    if batch:
+        run("hyprctl", "--batch", batch)
+        restart_layers()
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Hypr Monitors")
+        self.set_default_size(1000, 620)
+        self.mons, self.selected = [], None
+        self.loading = False
+        self.unapplied = False   # UI differs from what's live
+        self.view = None         # frozen view transform while dragging
+        self.drag = None
+
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        tv.add_top_bar(header)
+
+        reload_btn = Gtk.Button(icon_name="view-refresh-symbolic",
+                                tooltip_text="Discard edits and re-read the live setup")
+        reload_btn.connect("clicked", lambda *_: self.load())
+        header.pack_start(reload_btn)
+
+        self.save_btn = Gtk.Button(label="Save")
+        self.save_btn.set_tooltip_text("Write the live setup to monitors.conf (keeps a backup)")
+        self.save_btn.connect("clicked", self.on_save)
+        header.pack_end(self.save_btn)
+        self.apply_btn = Gtk.Button(label="Apply")
+        self.apply_btn.add_css_class("suggested-action")
+        self.apply_btn.set_tooltip_text(f"Try it live; reverts in {REVERT_SECS}s unless you keep it")
+        self.apply_btn.connect("clicked", self.on_apply)
+        header.pack_end(self.apply_btn)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, position=620)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                       margin_top=12, margin_bottom=12, margin_start=12, margin_end=6)
+        self.canvas = Gtk.DrawingArea(hexpand=True, vexpand=True)
+        self.canvas.set_draw_func(self.draw)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.on_drag_begin)
+        drag.connect("drag-update", self.on_drag_update)
+        drag.connect("drag-end", self.on_drag_end)
+        self.canvas.add_controller(drag)
+        frame = Gtk.Frame(child=self.canvas)
+        left.append(frame)
+        hint = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label", "caption"],
+                         label="Drag monitors to arrange them (edges snap together). "
+                               "Click one to edit it on the right.")
+        left.append(hint)
+        self.note = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label", "caption"])
+        left.append(self.note)
+        paned.set_start_child(left)
+
+        self.side = Adw.PreferencesPage()
+        paned.set_end_child(self.side)
+        self.group = None
+
+        tv.set_content(paned)
+        self.toasts.set_child(tv)
+        self.set_content(self.toasts)
+        self.load()
+
+    # ---------- state ----------
+    def load(self):
+        self.mons = [Mon(d) for d in hypr_monitors()]
+        self.mons.sort(key=lambda m: (not m.enabled, m.x, m.y))
+        managed = [m for m in self.mons if m.managed]
+        names = [m.name for m in self.mons if not m.managed]
+        self.note.set_label(
+            f"{', '.join(names)} (laptop panel) is left to Omarchy's lid toggle and is never changed here."
+            if names else "")
+        if not self.selected or self.selected not in [m.name for m in managed]:
+            self.selected = managed[0].name if managed else None
+        self.unapplied = False
+        self.view = None
+        self.build_side()
+        self.update_buttons()
+        self.canvas.queue_draw()
+
+    def mon(self, name):
+        return next((m for m in self.mons if m.name == name), None)
+
+    def changed(self):
+        self.unapplied = True
+        self.update_buttons()
+        self.canvas.queue_draw()
+
+    def update_buttons(self):
+        self.apply_btn.set_sensitive(self.unapplied)
+        self.save_btn.set_sensitive(not self.unapplied)
+
+    # ---------- side panel ----------
+    def build_side(self):
+        if self.group:
+            self.side.remove(self.group)
+        m = self.mon(self.selected) if self.selected else None
+        self.group = Adw.PreferencesGroup()
+        self.side.add(self.group)
+        if not m:
+            self.group.set_title("No external monitors")
+            return
+        self.loading = True
+        self.group.set_title(m.name)
+        self.group.set_description(m.desc)
+
+        en = Adw.SwitchRow(title="Enabled", active=m.enabled)
+        en.connect("notify::active", self.on_enabled, m)
+        self.group.add(en)
+
+        mode = Adw.ComboRow(title="Resolution & refresh",
+                            model=Gtk.StringList.new([x + " Hz" for x in m.modes]))
+        mode.set_selected(m.modes.index(m.mode))
+        mode.connect("notify::selected", lambda r, _p: self.edit(m, "mode", m.modes[r.get_selected()]))
+        self.group.add(mode)
+
+        scales = SCALES if any(abs(s - m.scale) < 0.01 for s in SCALES) else SCALES + [m.scale]
+        sc = Adw.ComboRow(title="Scale",
+                          model=Gtk.StringList.new([f"{s:.2f}".rstrip("0").rstrip(".") + "×" for s in scales]))
+        sc.set_selected(min(range(len(scales)), key=lambda i: abs(scales[i] - m.scale)))
+        sc.connect("notify::selected", lambda r, _p: self.edit(m, "scale", scales[r.get_selected()]))
+        self.group.add(sc)
+
+        tr = Adw.ComboRow(title="Rotation", model=Gtk.StringList.new([t[1] for t in TRANSFORMS]))
+        tr.set_selected(m.transform)
+        tr.connect("notify::selected", lambda r, _p: self.edit(m, "transform", r.get_selected()))
+        self.group.add(tr)
+
+        self.xrow = Adw.SpinRow.new_with_range(-20000, 20000, 1)
+        self.xrow.set_title("Position X")
+        self.xrow.set_value(m.x)
+        self.xrow.connect("notify::value", lambda r, _p: self.edit(m, "x", int(r.get_value())))
+        self.group.add(self.xrow)
+        self.yrow = Adw.SpinRow.new_with_range(-20000, 20000, 1)
+        self.yrow.set_title("Position Y")
+        self.yrow.set_value(m.y)
+        self.yrow.connect("notify::value", lambda r, _p: self.edit(m, "y", int(r.get_value())))
+        self.group.add(self.yrow)
+        for row in (mode, sc, tr, self.xrow, self.yrow):
+            en.bind_property("active", row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        self.loading = False
+
+    def edit(self, m, field, value):
+        if self.loading:
+            return
+        if field == "mode":
+            m.set_mode(value)
+        else:
+            setattr(m, field, value)
+        self.changed()
+
+    def on_enabled(self, row, _p, m):
+        if self.loading:
+            return
+        if not row.get_active() and sum(x.enabled for x in self.mons if x.managed) <= 1:
+            self.toast("At least one monitor has to stay on.")
+            self.loading = True
+            row.set_active(True)
+            self.loading = False
+            return
+        m.enabled = row.get_active()
+        self.changed()
+
+    def sync_pos_rows(self, m):
+        self.loading = True
+        self.xrow.set_value(m.x)
+        self.yrow.set_value(m.y)
+        self.loading = False
+
+    # ---------- canvas ----------
+    def compute_view(self, w, h):
+        act = [m for m in self.mons if m.managed and m.enabled]
+        if not act:
+            return (1.0, 0, 0)
+        x0 = min(m.x for m in act)
+        y0 = min(m.y for m in act)
+        x1 = max(m.x + m.logical()[0] for m in act)
+        y1 = max(m.y + m.logical()[1] for m in act)
+        bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+        pad = 40
+        s = min((w - 2 * pad) / (bw * 1.08), (h - 2 * pad) / (bh * 1.08))
+        ox = (w - bw * s) / 2 - x0 * s
+        oy = (h - bh * s) / 2 - y0 * s
+        return (s, ox, oy)
+
+    def draw(self, _area, cr, w, h):
+        s, ox, oy = self.view or self.compute_view(w, h)
+        self.cur_view = (s, ox, oy)
+        for m in self.mons:
+            if not (m.managed and m.enabled):
+                continue
+            lw, lh = m.logical()
+            x, y, rw, rh = ox + m.x * s, oy + m.y * s, lw * s, lh * s
+            sel = m.name == self.selected
+            cr.set_source_rgba(0.21, 0.52, 0.89, 0.85) if sel else cr.set_source_rgba(0.5, 0.5, 0.55, 0.55)
+            cr.rectangle(x + 2, y + 2, rw - 4, rh - 4)
+            cr.fill_preserve()
+            cr.set_source_rgba(1, 1, 1, 0.9 if sel else 0.4)
+            cr.set_line_width(2)
+            cr.stroke()
+            cr.save()
+            cr.rectangle(x + 4, y + 4, rw - 8, rh - 8)
+            cr.clip()
+            cr.set_source_rgb(1, 1, 1)
+            cr.select_font_face("Sans", 0, 1)
+            cr.set_font_size(max(10, min(18, rw / 10)))
+            cr.move_to(x + 10, y + 24)
+            cr.show_text(m.name)
+            cr.select_font_face("Sans", 0, 0)
+            cr.set_font_size(max(9, min(13, rw / 14)))
+            cr.move_to(x + 10, y + 42)
+            cr.show_text(f"{m.mode} Hz")
+            cr.move_to(x + 10, y + 58)
+            cr.show_text(f"{fmt_num(m.scale)}×  ·  {m.x}, {m.y}")
+            cr.restore()
+
+    def hit(self, px, py):
+        s, ox, oy = self.cur_view
+        for m in reversed(self.mons):
+            if m.managed and m.enabled:
+                lw, lh = m.logical()
+                if ox + m.x * s <= px <= ox + (m.x + lw) * s and oy + m.y * s <= py <= oy + (m.y + lh) * s:
+                    return m
+        return None
+
+    def on_drag_begin(self, _g, px, py):
+        if not hasattr(self, "cur_view"):
+            return
+        m = self.hit(px, py)
+        if not m:
+            return
+        if m.name != self.selected:
+            self.selected = m.name
+            self.build_side()
+        self.view = self.cur_view
+        self.drag = (m, m.x, m.y)
+        self.canvas.queue_draw()
+
+    def on_drag_update(self, _g, dx, dy):
+        if not self.drag:
+            return
+        m, sx, sy = self.drag
+        s = self.view[0]
+        nx, ny = sx + dx / s, sy + dy / s
+        lw, lh = m.logical()
+        thr = SNAP_PX / s
+        others = [o for o in self.mons if o.managed and o.enabled and o is not m]
+        bx = by = None
+        for o in others:
+            ow, oh = o.logical()
+            for cand in (o.x - lw, o.x + ow, o.x, o.x + ow - lw):
+                if abs(nx - cand) < thr and (bx is None or abs(nx - cand) < abs(nx - bx)):
+                    bx = cand
+            for cand in (o.y - lh, o.y + oh, o.y, o.y + oh - lh):
+                if abs(ny - cand) < thr and (by is None or abs(ny - cand) < abs(ny - by)):
+                    by = cand
+        m.x = round(bx if bx is not None else nx)
+        m.y = round(by if by is not None else ny)
+        self.sync_pos_rows(m)
+        self.changed()
+
+    def on_drag_end(self, *_):
+        self.drag = None
+        self.view = None
+        self.canvas.queue_draw()
+
+    # ---------- validation ----------
+    def normalize_and_check(self):
+        act = [m for m in self.mons if m.managed and m.enabled]
+        if not act:
+            return "At least one monitor has to stay on."
+        x0, y0 = min(m.x for m in act), min(m.y for m in act)
+        for m in act:
+            m.x -= x0
+            m.y -= y0
+        for i, a in enumerate(act):
+            aw, ah = a.logical()
+            for b in act[i + 1:]:
+                bw, bh = b.logical()
+                if a.x < b.x + bw and b.x < a.x + aw and a.y < b.y + bh and b.y < a.y + ah:
+                    return f"{a.name} and {b.name} overlap. Move them apart first."
+        return None
+
+    # ---------- actions ----------
+    def toast(self, msg):
+        self.toasts.add_toast(Adw.Toast(title=msg, timeout=4))
+
+    def on_apply(self, *_):
+        err = self.normalize_and_check()
+        if err:
+            self.toast(err)
+            return
+        before = [Mon(d) for d in hypr_monitors()]
+        apply_rules(self.mons)
+        self.unapplied = False
+        self.update_buttons()
+
+        remaining = [REVERT_SECS]
+        dlg = Adw.AlertDialog(heading="Keep these display settings?",
+                              body=f"Reverting in {REVERT_SECS} seconds…")
+        dlg.add_response("revert", "Revert")
+        dlg.add_response("keep", "Keep")
+        dlg.set_response_appearance("keep", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("keep")
+        dlg.set_close_response("revert")
+        done = [False]
+
+        def finish(keep):
+            if done[0]:
+                return
+            done[0] = True
+            if keep:
+                self.load()
+                self.toast("Applied. Click Save to keep it after a reboot.")
+            else:
+                apply_rules(before)
+
+                def after_revert():
+                    self.load()
+                    self.toast("Reverted.")
+                    return False
+                GLib.timeout_add(400, after_revert)
+
+        def tick():
+            if done[0]:
+                return False
+            remaining[0] -= 1
+            if remaining[0] <= 0:
+                dlg.force_close()
+                return False
+            dlg.set_body(f"Reverting in {remaining[0]} seconds…")
+            return True
+
+        dlg.connect("response", lambda _d, r: finish(r == "keep"))
+        GLib.timeout_add_seconds(1, tick)
+        dlg.present(self)
+
+    def on_save(self, *_):
+        live = [Mon(d) for d in hypr_monitors()]
+        block = [BEGIN] + [f"monitor = {m.rule()}" for m in live if m.managed] + [END]
+        managed_names = {m.name for m in live if m.managed}
+        try:
+            with open(CONF) as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            lines = []
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        n = 1
+        while os.path.exists(os.path.join(BACKUP_DIR, f"monitors.conf.{stamp}")):
+            n += 1
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{n}"
+        if os.path.exists(CONF):
+            shutil.copy2(CONF, os.path.join(BACKUP_DIR, f"monitors.conf.{stamp}"))
+
+        out, inside = [], False
+        for ln in lines:
+            if ln.strip() == BEGIN:
+                inside = True
+                continue
+            if ln.strip() == END:
+                inside = False
+                continue
+            if inside:
+                continue
+            st = ln.strip()
+            if st.startswith("monitor") and "=" in st:
+                key, _, val = st.partition("=")
+                if key.strip() == "monitor" and val.split(",")[0].strip() in managed_names:
+                    out.append("# (moved to the hypr-monitors block below) " + ln)
+                    continue
+            out.append(ln)
+        while out and not out[-1].strip():
+            out.pop()
+        out += ["", *block, ""]
+        tmp = CONF + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("\n".join(out))
+        os.replace(tmp, CONF)
+
+        run("hyprctl", "reload")
+        errs = run("hyprctl", "configerrors").stdout.strip()
+        if errs:
+            shutil.copy2(os.path.join(BACKUP_DIR, f"monitors.conf.{stamp}"), CONF)
+            run("hyprctl", "reload")
+            self.toast("Hyprland reported config errors, so the previous file was restored.")
+        else:
+            self.toast(f"Saved. Backup: monitor-backups/monitors.conf.{stamp}")
+        self.load()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.hypr.monitors")
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    App().run()
