@@ -6,10 +6,12 @@ Safety rules:
     confirm within a few seconds.
   * "Save" writes only a clearly marked block at the end of monitors.conf,
     after making a timestamped backup. Every other line is kept.
-  * The laptop panel (eDP-*) is never written, so Omarchy's lid toggle keeps
+  * The laptop panel (eDP-*) is never written, so lid-close handling keeps
     control of it.
 """
+import ctypes.util
 import datetime
+import glob
 import json
 import os
 import shutil
@@ -31,7 +33,6 @@ TRANSFORMS = [(0, "Normal"), (1, "90°"), (2, "180°"), (3, "270°")]
 REVERT_SECS = 15
 SNAP_PX = 12  # snap distance in screen pixels
 IDENTIFY_SECS = 4
-LAYER_SHELL_LIB = "/usr/lib/libgtk4-layer-shell.so"
 IDENTIFY_CSS = b"""
 window.identify { background: transparent; }
 .identify-card { background: alpha(#101018, 0.88); border-radius: 28px;
@@ -80,6 +81,14 @@ def short_vendor(make, model=""):
 def display_label(name, make, model=""):
     vendor = short_vendor(make, model)
     return f"{name} · {vendor}" if vendor else name
+
+
+def fit_text(cr, text, max_w, size, min_size=8):
+    """Set the largest font size <= size at which text fits in max_w pixels."""
+    cr.set_font_size(size)
+    w = cr.text_extents(text).x_advance
+    if w > max_w > 0:
+        cr.set_font_size(max(min_size, size * max_w / w))
 
 
 def fmt_num(v):
@@ -141,17 +150,84 @@ class Mon:
         return (self.mode, self.x, self.y, self.scale, self.transform, self.enabled)
 
 
+def find_layer_shell():
+    """Path (or soname) of libgtk4-layer-shell, on any distro; None if missing."""
+    for d in ("/usr/lib", "/usr/lib64", "/usr/local/lib",
+              *glob.glob("/usr/lib/*-linux-gnu*")):
+        for n in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):
+            if os.path.exists(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return ctypes.util.find_library("gtk4-layer-shell")
+
+
+def respawn(name):
+    """Restart every running copy of a program with its original command line."""
+    cmds = []
+    for pid in run("pgrep", "-x", name).stdout.split():
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode() for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if argv and argv not in cmds:
+            cmds.append(argv)
+    if not cmds:
+        return
+    run("pkill", "-x", name)
+    launcher = ["uwsm-app", "--"] if shutil.which("uwsm-app") else []
+    for argv in cmds:
+        subprocess.Popen([*launcher, *argv], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def restart_layers():
-    """Waybar and the wallpaper don't follow monitors that moved: restart them."""
-    if shutil.which("omarchy-restart-waybar"):
+    """Waybar and swaybg don't follow monitors that moved: restart them if running."""
+    if shutil.which("omarchy-restart-waybar") and run("pgrep", "-x", "waybar").returncode == 0:
         subprocess.Popen(["omarchy-restart-waybar"], start_new_session=True)
-    bg = os.path.expanduser("~/.config/omarchy/current/background")
-    if run("pgrep", "-x", "swaybg").returncode == 0 and os.path.exists(bg):
-        run("pkill", "-x", "swaybg")
-        launcher = ["uwsm-app", "--"] if shutil.which("uwsm-app") else []
-        subprocess.Popen([*launcher, "swaybg", "-i", bg, "-m", "fill"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+    else:
+        respawn("waybar")
+    respawn("swaybg")
+
+
+def sourced_files(path, depth=0, seen=None):
+    """hyprland.conf plus every file it sources (recursively, globs expanded)."""
+    seen = set() if seen is None else seen
+    path = os.path.realpath(path)
+    if depth > 6 or path in seen or not os.path.isfile(path):
+        return seen
+    seen.add(path)
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return seen
+    for ln in lines:
+        key, eq, val = ln.split("#", 1)[0].partition("=")
+        if eq and key.strip() == "source":
+            pattern = os.path.expanduser(os.path.expandvars(val.strip()))
+            if not os.path.isabs(pattern):
+                pattern = os.path.join(os.path.dirname(path), pattern)
+            for p in glob.glob(pattern):
+                sourced_files(p, depth + 1, seen)
+    return seen
+
+
+def config_problem():
+    """Return (message, can_add_source) if Hyprland may not read CONF, else None."""
+    if os.environ.get("HYPR_MONITORS_CONF"):
+        return None
+    hypr = os.path.dirname(CONF)
+    main = os.path.join(hypr, "hyprland.conf")
+    if os.path.exists(os.path.join(hypr, "hyprland.lua")):
+        return ("You have a hyprland.lua. If Hyprland is using the Lua config, it won't "
+                "read monitors.conf, and saving will have no effect after a restart.", False)
+    if not os.path.exists(main):
+        return ("hyprland.conf wasn't found, so monitors.conf may never be loaded.", False)
+    if os.path.realpath(CONF) not in sourced_files(main):
+        return ("Your hyprland.conf doesn't load monitors.conf, so saved settings would be "
+                "ignored after a restart. Add this line to hyprland.conf?\n\n"
+                f"source = {CONF.replace(os.path.expanduser('~'), '~', 1)}", True)
+    return None
 
 
 def apply_rules(mons):
@@ -234,7 +310,7 @@ class Window(Adw.ApplicationWindow):
         managed = [m for m in self.mons if m.managed]
         names = [m.name for m in self.mons if not m.managed]
         self.note.set_label(
-            f"{', '.join(names)} (laptop panel) is left to Omarchy's lid toggle and is never changed here."
+            f"{', '.join(names)} (laptop panel) is never changed here, so your lid-close settings stay in charge of it."
             if names else "")
         if not self.selected or self.selected not in [m.name for m in managed]:
             self.selected = managed[0].name if managed else None
@@ -369,11 +445,11 @@ class Window(Adw.ApplicationWindow):
             cr.clip()
             cr.set_source_rgb(1, 1, 1)
             cr.select_font_face("Sans", 0, 1)
-            cr.set_font_size(max(10, min(18, rw / 10)))
+            fit_text(cr, m.label, rw - 20, 18)
             cr.move_to(x + 10, y + 24)
             cr.show_text(m.label)
             cr.select_font_face("Sans", 0, 0)
-            cr.set_font_size(max(9, min(13, rw / 14)))
+            fit_text(cr, f"{m.mode} Hz", rw - 20, 13)
             cr.move_to(x + 10, y + 42)
             cr.show_text(f"{m.mode} Hz")
             cr.move_to(x + 10, y + 58)
@@ -505,8 +581,11 @@ class Window(Adw.ApplicationWindow):
         if self.identify_proc and self.identify_proc.poll() is None:
             return
         env = dict(os.environ)
-        if os.path.exists(LAYER_SHELL_LIB):
-            env["LD_PRELOAD"] = ":".join(filter(None, [LAYER_SHELL_LIB, env.get("LD_PRELOAD")]))
+        lib = find_layer_shell()
+        if not lib:
+            self.toast("Identify needs gtk4-layer-shell. Install it with your package manager.")
+            return
+        env["LD_PRELOAD"] = ":".join(filter(None, [lib, env.get("LD_PRELOAD")]))
         self.identify_proc = subprocess.Popen(
             [sys.executable, os.path.realpath(__file__), "--identify"], env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -518,12 +597,39 @@ class Window(Adw.ApplicationWindow):
                 return True
             self.identify_btn.set_sensitive(True)
             if code != 0:
-                self.toast("Couldn't show the labels: gtk4-layer-shell is missing "
-                           "(sudo pacman -S gtk4-layer-shell).")
+                self.toast("Couldn't show the labels (gtk4-layer-shell didn't start).")
             return False
         GLib.timeout_add(200, check)
 
     def on_save(self, *_):
+        problem = config_problem()
+        if not problem:
+            self.do_save()
+            return
+        msg, can_add = problem
+        dlg = Adw.AlertDialog(heading="monitors.conf may not be loaded", body=msg)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("save", "Save anyway")
+        if can_add:
+            dlg.add_response("add", "Add line and save")
+            dlg.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("add")
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, r):
+            if r == "add":
+                main = os.path.join(os.path.dirname(CONF), "hyprland.conf")
+                stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                os.makedirs(BACKUP_DIR, exist_ok=True)
+                shutil.copy2(main, os.path.join(BACKUP_DIR, f"hyprland.conf.{stamp}"))
+                with open(main, "a") as f:
+                    f.write(f"\n# Added by Hypr Monitors\nsource = {CONF}\n")
+            if r in ("add", "save"):
+                self.do_save()
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def do_save(self):
         live = [Mon(d) for d in hypr_monitors()]
         block = [BEGIN] + [f"monitor = {m.rule()}" for m in live if m.managed] + [END]
         managed_names = {m.name for m in live if m.managed}
