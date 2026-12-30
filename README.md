@@ -7,6 +7,8 @@ Built with Python, GTK 4 and libadwaita. It works well with [Omarchy](https://om
 
 - Drag monitors on a canvas to arrange them; edges snap together.
 - Per monitor: resolution and refresh rate, scale, rotation, exact position, on/off.
+- **Identify** shows each monitor's name, model and mode in big letters on that screen
+  (click a label or wait 4 seconds to dismiss).
 - Refuses overlapping layouts and won't let you turn every monitor off.
 
 ## Safety
@@ -26,8 +28,9 @@ Built with Python, GTK 4 and libadwaita. It works well with [Omarchy](https://om
 
 - Hyprland (`hyprctl` on `PATH`)
 - Python 3, PyGObject, GTK 4 and libadwaita ≥ 1.5
+- `gtk4-layer-shell` (only for the Identify button)
 
-  On Arch: `sudo pacman -S python-gobject gtk4 libadwaita`
+  On Arch: `sudo pacman -S python-gobject gtk4 libadwaita gtk4-layer-shell`
 
 ## Install
 

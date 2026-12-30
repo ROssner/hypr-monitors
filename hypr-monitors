@@ -14,12 +14,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk  # noqa: E402
 
 CONF = os.environ.get("HYPR_MONITORS_CONF") or os.path.expanduser("~/.config/hypr/monitors.conf")
 BACKUP_DIR = os.path.join(os.path.dirname(CONF), "monitor-backups")
@@ -29,6 +30,15 @@ SCALES = [1.0, 1.25, 1.333333, 1.5, 1.6, 1.666667, 2.0]
 TRANSFORMS = [(0, "Normal"), (1, "90°"), (2, "180°"), (3, "270°")]
 REVERT_SECS = 15
 SNAP_PX = 12  # snap distance in screen pixels
+IDENTIFY_SECS = 4
+LAYER_SHELL_LIB = "/usr/lib/libgtk4-layer-shell.so"
+IDENTIFY_CSS = b"""
+window.identify { background: transparent; }
+.identify-card { background: alpha(#101018, 0.88); border-radius: 28px;
+                 border: 3px solid alpha(#3584e4, 0.9); padding: 36px 64px; }
+.identify-name { font-size: 110px; font-weight: 800; color: white; }
+.identify-sub  { font-size: 22px; color: alpha(white, 0.8); }
+"""
 
 
 def run(*cmd):
@@ -136,6 +146,13 @@ class Window(Adw.ApplicationWindow):
                                 tooltip_text="Discard edits and re-read the live setup")
         reload_btn.connect("clicked", lambda *_: self.load())
         header.pack_start(reload_btn)
+
+        self.identify_btn = Gtk.Button(
+            child=Adw.ButtonContent(icon_name="video-display-symbolic", label="Identify"),
+            tooltip_text="Show each monitor's name on that screen")
+        self.identify_btn.connect("clicked", self.on_identify)
+        header.pack_start(self.identify_btn)
+        self.identify_proc = None
 
         self.save_btn = Gtk.Button(label="Save")
         self.save_btn.set_tooltip_text("Write the live setup to monitors.conf (keeps a backup)")
@@ -450,6 +467,28 @@ class Window(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(1, tick)
         dlg.present(self)
 
+    def on_identify(self, *_):
+        if self.identify_proc and self.identify_proc.poll() is None:
+            return
+        env = dict(os.environ)
+        if os.path.exists(LAYER_SHELL_LIB):
+            env["LD_PRELOAD"] = ":".join(filter(None, [LAYER_SHELL_LIB, env.get("LD_PRELOAD")]))
+        self.identify_proc = subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "--identify"], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.identify_btn.set_sensitive(False)
+
+        def check():
+            code = self.identify_proc.poll()
+            if code is None:
+                return True
+            self.identify_btn.set_sensitive(True)
+            if code != 0:
+                self.toast("Couldn't show the labels: gtk4-layer-shell is missing "
+                           "(sudo pacman -S gtk4-layer-shell).")
+            return False
+        GLib.timeout_add(200, check)
+
     def on_save(self, *_):
         live = [Mon(d) for d in hypr_monitors()]
         block = [BEGIN] + [f"monitor = {m.rule()}" for m in live if m.managed] + [END]
@@ -504,6 +543,50 @@ class Window(Adw.ApplicationWindow):
         self.load()
 
 
+def identify_main():
+    """Show a big label on every active monitor (runs in its own process,
+    because gtk4-layer-shell has to be preloaded before GTK starts)."""
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LayerShell
+
+    Gtk.init()
+    if not LayerShell.is_supported():
+        sys.exit(3)
+    info = {m["name"]: m for m in hypr_monitors()}
+    css = Gtk.CssProvider()
+    css.load_from_data(IDENTIFY_CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    loop = GLib.MainLoop()
+    monitors = Gdk.Display.get_default().get_monitors()
+    for i in range(monitors.get_n_items()):
+        gm = monitors.get_item(i)
+        name = gm.get_connector() or "?"
+        d = info.get(name, {})
+        win = Gtk.Window(css_classes=["identify"])
+        LayerShell.init_for_window(win)
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_monitor(win, gm)
+        LayerShell.set_namespace(win, "hypr-monitors-identify")
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                       css_classes=["identify-card"])
+        card.append(Gtk.Label(label=name, css_classes=["identify-name"]))
+        model = f'{d.get("make", "")} {d.get("model", "")}'.strip()
+        if d:
+            mode = f'{d["width"]}×{d["height"]} @ {d["refreshRate"]:.0f} Hz · {fmt_num(float(d["scale"]))}×'
+            card.append(Gtk.Label(label=model, css_classes=["identify-sub"]))
+            card.append(Gtk.Label(label=mode, css_classes=["identify-sub"]))
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: loop.quit())
+        card.add_controller(click)
+        win.set_child(card)
+        win.present()
+    GLib.timeout_add_seconds(IDENTIFY_SECS, lambda: loop.quit() or False)
+    loop.run()
+
+
 class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id="local.hypr.monitors")
@@ -514,4 +597,7 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
-    App().run()
+    if "--identify" in sys.argv:
+        identify_main()
+    else:
+        App().run()
